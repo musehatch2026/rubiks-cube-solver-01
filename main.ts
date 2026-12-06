@@ -314,9 +314,7 @@ function buildTables() {
       }
     }
   }
-  prST = bfsPrune(495, 2187, sliceMove, twistMove, 18, GS, 0);
-  prSF = bfsPrune(495, 2048, sliceMove, flipMove, 18, GS, 0);
-  prTF = bfsPrune(2187, 2048, twistMove, flipMove, 18, 0, 0);
+  buildMitm1();;
   prCS = bfsPrune(40320, 24, cornerMove, slicePermMove, 10, 0, 0);
   prUS = bfsPrune(40320, 24, udMove, slicePermMove, 10, 0, 0);
   buildMitm();
@@ -358,10 +356,69 @@ function buildTables() {
   }
   distSS = bfsPrune(495 * 24, 1, ssMove, new Uint16Array(18), 18, GS * 24, 0);
 }
+let minF = null, minT = null, minS32 = null;
 function h1(t, f, s) {
-  const a = prST[s * 2187 + t], b = prSF[s * 2048 + f], c = prTF[t * 2048 + f];
+  const a = minF[s * 2187 + t], b = minT[s * 2048 + f], c = minS32[(t * 2048 + f) * 16 + (s >> 5)];
   const m = a > b ? a : b;
   return m > c ? m : c;
+}
+// Phase-1 exact distance shell: BFS in (twist, flip, slice) space to depth 7.
+// Absent states have exact phase-1 distance >= 8, so 8 is an admissible bound.
+const M1_SIZE = 1 << 25;
+let m1Key = new Uint32Array(M1_SIZE).fill(0xFFFFFFFF);
+function m1Hash(key) {
+  return (Math.imul(key, 2654435761) >>> 7) & (M1_SIZE - 1);
+}
+function buildMitm1() {
+  minF = new Uint8Array(495 * 2187).fill(8);
+  minT = new Uint8Array(495 * 2048).fill(8);
+  minS32 = new Uint8Array(2187 * 2048 * 16).fill(8);
+  function updMin(key, d) {
+    const s = key % 495;
+    const tf = (key / 495) | 0;
+    const t = (tf / 2048) | 0;
+    const f = tf % 2048;
+    const a = s * 2187 + t;
+    if (d < minF[a]) minF[a] = d;
+    const b = s * 2048 + f;
+    if (d < minT[b]) minT[b] = d;
+    const c = tf * 16 + (s >> 5);
+    if (d < minS32[c]) minS32[c] = d;
+  }
+  const rootKey = GS;
+  m1Key[m1Hash(rootKey)] = rootKey;
+  updMin(rootKey, 0);
+  const queue = new Uint32Array(14000000);
+  queue[0] = rootKey;
+  let head = 0, tail = 1;
+  for (let depth = 0; depth < 7; depth++) {
+    const levelEnd = tail;
+    for (; head < levelEnd; head++) {
+      const key0 = queue[head];
+      const s = key0 % 495;
+      const tf = (key0 / 495) | 0;
+      const t = (tf / 2048) | 0;
+      const f = tf % 2048;
+      const tb = t * 18, fb = f * 18, sb = s * 18;
+      for (let m = 0; m < 18; m++) {
+        const nt = twistMove[tb + m], nf = flipMove[fb + m], ns = sliceMove[sb + m];
+        const key = (nt * 2048 + nf) * 495 + ns;
+        let idx = m1Hash(key);
+        for (;;) {
+          const k = m1Key[idx];
+          if (k === key) break;
+          if (k === 0xFFFFFFFF) {
+            m1Key[idx] = key;
+            queue[tail++] = key;
+            updMin(key, depth + 1);
+            break;
+          }
+          idx = (idx + 1) & (M1_SIZE - 1);
+        }
+      }
+    }
+  }
+  m1Key = null;
 }
 function h2(c, u, sp) {
   const a = prCS[c * 24 + sp], b = prUS[u * 24 + sp];
@@ -372,7 +429,7 @@ function h2(c, u, sp) {
 // (cornerPerm, udEdgePerm, slicePerm). A hit gives the exact phase-2 distance and a
 // first solving move; a miss proves distance >= MITM_DEPTH + 1.
 const MITM_DEPTH = 7;
-const MITM_SIZE = 1 << 22;
+const MITM_SIZE = 1 << 21;
 const mitmKey = new Uint32Array(MITM_SIZE).fill(0xFFFFFFFF);
 const mitmVal = new Uint16Array(MITM_SIZE);
 const P2INV = [2, 1, 0, 5, 4, 3, 6, 7, 8, 9];
@@ -389,33 +446,74 @@ function mitmLookup(c, u, sp) {
     idx = (idx + 1) & (MITM_SIZE - 1);
   }
 }
+const M8_SIZE = 1 << 23;
+const m8Key = new Uint32Array(M8_SIZE).fill(0xFFFFFFFF);
+const m8Val = new Uint16Array(M8_SIZE);
+function m8Hash(c, u, sp) {
+  return (Math.imul(c, 2246822519) ^ Math.imul(u, 3266489917) ^ Math.imul(sp + 1, 668265263)) & (M8_SIZE - 1);
+}
+function m8Lookup(c, u, sp) {
+  const key32 = c * 40320 + u;
+  let idx = m8Hash(c, u, sp);
+  for (;;) {
+    const k = m8Key[idx];
+    if (k === 0xFFFFFFFF) return -1;
+    if (k === key32 && (m8Val[idx] >> 4) === sp) return m8Val[idx] & 15;
+    idx = (idx + 1) & (M8_SIZE - 1);
+  }
+}
 function buildMitm() {
-  const qc = [0], qu = [0], qsp = [0], qd = [0];
-  let head = 0;
+  const qk = new Uint32Array(1200000), qsd = new Uint32Array(1200000);
+  let head = 0, tail = 0;
   {
     const idx = mitmHash(0, 0, 0);
     mitmKey[idx] = 0; mitmVal[idx] = 0;
   }
-  while (head < qc.length) {
-    const c = qc[head], u = qu[head], sp = qsp[head], d = qd[head];
+  qk[tail] = 0; qsd[tail] = 0; tail++;
+  while (head < tail) {
+    const key32 = qk[head], sd = qsd[head];
     head++;
+    const d = sd & 15;
     if (d >= MITM_DEPTH) continue;
+    const sp = sd >> 4;
+    const c = (key32 / 40320) | 0, u = key32 % 40320;
     const cb = c * 10, ub = u * 10, sb = sp * 10;
     for (let pi = 0; pi < 10; pi++) {
       const nc = cornerMove[cb + pi], nu = udMove[ub + pi], nsp = slicePermMove[sb + pi];
-      const key32 = nc * 40320 + nu;
+      const nkey = nc * 40320 + nu;
       let idx = mitmHash(nc, nu, nsp);
       let exists = false;
       for (;;) {
         const k = mitmKey[idx];
         if (k === 0xFFFFFFFF) break;
-        if (k === key32 && (mitmVal[idx] >> 7) === nsp) { exists = true; break; }
+        if (k === nkey && (mitmVal[idx] >> 7) === nsp) { exists = true; break; }
         idx = (idx + 1) & (MITM_SIZE - 1);
       }
       if (exists) continue;
-      mitmKey[idx] = key32;
+      mitmKey[idx] = nkey;
       mitmVal[idx] = nsp * 128 + (d + 1) * 16 + P2INV[pi];
-      qc.push(nc); qu.push(nu); qsp.push(nsp); qd.push(d + 1);
+      qk[tail] = nkey; qsd[tail] = nsp * 16 + (d + 1); tail++;
+    }
+  }
+  // Depth-8 shell: states at exact phase-2 distance 8, with a move back to depth 7.
+  for (let i = 0; i < tail; i++) {
+    const sd = qsd[i];
+    if ((sd & 15) !== MITM_DEPTH) continue;
+    const sp = sd >> 4;
+    const key32 = qk[i];
+    const c = (key32 / 40320) | 0, u = key32 % 40320;
+    const cb = c * 10, ub = u * 10, sb = sp * 10;
+    for (let pi = 0; pi < 10; pi++) {
+      const nc = cornerMove[cb + pi], nu = udMove[ub + pi], nsp = slicePermMove[sb + pi];
+      if (mitmLookup(nc, nu, nsp) >= 0) continue;
+      const nkey = nc * 40320 + nu;
+      let idx = m8Hash(nc, nu, nsp);
+      for (;;) {
+        const k = m8Key[idx];
+        if (k === 0xFFFFFFFF) { m8Key[idx] = nkey; m8Val[idx] = nsp * 16 + P2INV[pi]; break; }
+        if (k === nkey && (m8Val[idx] >> 4) === nsp) break;
+        idx = (idx + 1) & (M8_SIZE - 1);
+      }
     }
   }
 }
@@ -431,42 +529,6 @@ function mitmPath(c, u, sp) {
   }
   return res;
 }
-// Phase-2 transposition table: states proven unsolvable within `rem` moves this call.
-const TT_SIZE = 1 << 21;
-const ttKey = new Uint32Array(TT_SIZE).fill(0xFFFFFFFF);
-const ttVal = new Uint16Array(TT_SIZE);
-const ttEpoch = new Int32Array(TT_SIZE);
-let ttCurEpoch = 0;
-function ttHash(c, u, sp) {
-  return (Math.imul(c, 2246822519) ^ Math.imul(u, 3266489917) ^ Math.imul(sp + 1, 668265263)) & (TT_SIZE - 1);
-}
-function ttPrune(c, u, sp, prevFace, rem) {
-  const key32 = c * 40320 + u;
-  const pf1 = prevFace + 1;
-  let idx = ttHash(c, u, sp);
-  for (;;) {
-    if (ttEpoch[idx] !== ttCurEpoch) return false;
-    if (ttKey[idx] === key32 && (ttVal[idx] >> 9) === sp && ((ttVal[idx] >> 6) & 7) === pf1) return (ttVal[idx] & 63) >= rem;
-    idx = (idx + 1) & (TT_SIZE - 1);
-  }
-}
-function ttStore(c, u, sp, prevFace, rem) {
-  const key32 = c * 40320 + u;
-  const pf1 = prevFace + 1;
-  let idx = ttHash(c, u, sp);
-  for (;;) {
-    if (ttEpoch[idx] !== ttCurEpoch) {
-      ttEpoch[idx] = ttCurEpoch; ttKey[idx] = key32; ttVal[idx] = sp * 512 + pf1 * 64 + rem;
-      return;
-    }
-    if (ttKey[idx] === key32 && (ttVal[idx] >> 9) === sp && ((ttVal[idx] >> 6) & 7) === pf1) {
-      if ((ttVal[idx] & 63) < rem) ttVal[idx] = sp * 512 + pf1 * 64 + rem;
-      return;
-    }
-    idx = (idx + 1) & (TT_SIZE - 1);
-  }
-}
-
 // ---- axis conjugation via facelet geometry (x=R, y=U, z=F) ----
 function faceletGeom(face, n) {
   const r = ((n / 3) | 0) - 1, c = (n % 3) - 1;
@@ -525,7 +587,14 @@ function phase2Solve(c0, u0, sp0, limit, ctx) {
     return d <= limit ? mitmPath(c0, u0, sp0) : null;
   }
   if (limit < MITM_DEPTH + 1) return null;
-  ttCurEpoch++;
+  {
+    const pi8 = m8Lookup(c0, u0, sp0);
+    if (pi8 >= 0) {
+      const rest = mitmPath(cornerMove[c0 * 10 + pi8], udMove[u0 * 10 + pi8], slicePermMove[sp0 * 10 + pi8]);
+      return rest === null ? null : [P2[pi8]].concat(rest);
+    }
+    if (limit < MITM_DEPTH + 2) return null;
+  }
   const stack = [];
   let found = null;
   function dfs(g, c, u, sp, prevFace, bound) {
@@ -540,10 +609,19 @@ function phase2Solve(c0, u0, sp0, limit, ctx) {
       found = stack.concat(suffix);
       return true;
     }
-    if (g + MITM_DEPTH + 1 > bound) return false;
+    {
+      const pi8 = m8Lookup(c, u, sp);
+      if (pi8 >= 0) {
+        if (g + MITM_DEPTH + 1 > bound) return false;
+        const rest = mitmPath(cornerMove[c * 10 + pi8], udMove[u * 10 + pi8], slicePermMove[sp * 10 + pi8]);
+        if (rest === null) return false;
+        found = stack.concat([P2[pi8]], rest);
+        return true;
+      }
+      if (g + MITM_DEPTH + 2 > bound) return false;
+    }
     if (g >= bound) return false;
     const rem = bound - g;
-    if (ttPrune(c, u, sp, prevFace, rem)) return false;
     const cb = c * 10, ub = u * 10, sb = sp * 10;
     const base = g * 10;
     let cnt = 0;
@@ -578,10 +656,9 @@ function phase2Solve(c0, u0, sp0, limit, ctx) {
       if (dfs(g + 1, ord2C[slot], ord2U[slot], ord2S[slot], P2FACE[pi], bound)) return true;
       stack.pop();
     }
-    ttStore(c, u, sp, prevFace, rem);
     return false;
   }
-  const start = Math.max(h2(c0, u0, sp0), MITM_DEPTH + 1);
+  const start = Math.max(h2(c0, u0, sp0), MITM_DEPTH + 2);
   for (let bound = start; bound <= limit; bound++) {
     if (dfs(0, c0, u0, sp0, -1, bound)) return found;
   }
@@ -590,7 +667,7 @@ function phase2Solve(c0, u0, sp0, limit, ctx) {
 const ord1M = new Uint8Array(64 * 18), ord1H = new Uint8Array(64 * 18);
 const ord1T = new Uint16Array(64 * 18), ord1F = new Uint16Array(64 * 18), ord1S = new Uint16Array(64 * 18);
 const ord1CP = new Uint16Array(64 * 18), ord1SS = new Uint16Array(64 * 18);
-function phase1Children(g, t, f, s, prevFace, bound, cpCoord, ssCoord, totalBound) {
+function phase1Children(g, t, f, s, prevFace, bound, cpCoord, ssCoord, totalBound, out) {
   const tb = t * 18, fb = f * 18, sb = s * 18;
   const cpb = cpCoord * 18, ssb = ssCoord * 18;
   const base = g * 18;
@@ -600,14 +677,27 @@ function phase1Children(g, t, f, s, prevFace, bound, cpCoord, ssCoord, totalBoun
     if (fc === prevFace) continue;
     if (prevFace >= 0 && AXIS[m] === AXIS[prevFace * 3] && fc < prevFace) continue;
     const nt = twistMove[tb + m], nf = flipMove[fb + m], ns = sliceMove[sb + m];
-    const hh = h1(nt, nf, ns);
+    let hh = minF[ns * 2187 + nt];
     if (g + 1 + hh > bound) continue;
-    const ncp = cornerMove18[cpb + m], nss = ssMove[ssb + m];
-    const lb = distCP[ncp] > distSS[nss] ? distCP[ncp] : distSS[nss];
-    if (g + 1 + lb > totalBound) continue;
-    const slot = base + cnt++;
-    ord1M[slot] = m; ord1H[slot] = hh; ord1T[slot] = nt; ord1F[slot] = nf; ord1S[slot] = ns;
-    ord1CP[slot] = ncp; ord1SS[slot] = nss;
+    const _hf = minT[ns * 2048 + nf];
+    if (_hf > hh) { hh = _hf; if (g + 1 + hh > bound) continue; }
+    if (hh > bound - g - 4) {
+      const _ms = minS32[(nt * 2048 + nf) * 16 + (ns >> 5)];
+      if (_ms > hh) { hh = _ms; if (g + 1 + hh > bound) continue; }
+    }
+    const ncp = cornerMove18[cpb + m];
+    if (g + 1 + distCP[ncp] > totalBound) continue;
+    const nss = ssMove[ssb + m];
+    if (g + 1 + distSS[nss] > totalBound) continue;
+    if (out !== null) {
+      const o = cnt * 7;
+      out[o] = m; out[o + 1] = hh; out[o + 2] = nt; out[o + 3] = nf; out[o + 4] = ns; out[o + 5] = ncp; out[o + 6] = nss;
+      cnt++;
+    } else {
+      const slot = base + cnt++;
+      ord1M[slot] = m; ord1H[slot] = hh; ord1T[slot] = nt; ord1F[slot] = nf; ord1S[slot] = ns;
+      ord1CP[slot] = ncp; ord1SS[slot] = nss;
+    }
   }
   return cnt;
 }
@@ -620,7 +710,7 @@ function phase1First(cubie, ctx) {
     if (++ctx.n > ctx.cap) throw BUDGET;
     if (t === 0 && f === 0 && s === GS) { found = stack.slice(); return true; }
     if (g >= bound) return false;
-    const cnt = phase1Children(g, t, f, s, prevFace, bound, cpCoord, ssCoord, 1000000);
+    const cnt = phase1Children(g, t, f, s, prevFace, bound, cpCoord, ssCoord, 1000000, null);
     const base = g * 18;
     for (let i = 0; i < cnt; i++) {
       const slot = base + i;
@@ -653,97 +743,215 @@ function solveView(cubie, ctx) {
 // (corner-permutation and slice-order distances). Candidates at each level are
 // processed in chunks ordered by phase-2 lower bound. Processed phase-2 states
 // persist in state.seen; state.d1 resumes at the next unfinished level.
-function improveView(viewCubie, back, origCubie, cubeBest, onImprove, ctx, state) {
+const epBufA = new Uint8Array(12), epBufB = new Uint8Array(12);
+// Global bounded seen-table for processed phase-2 states, keyed by (owner, key).
+// Resets wholesale when load exceeds 70% (dedupe loss only; replay gate keeps
+// every adopted solution valid regardless).
+const SEEN_SIZE = 1 << 22;
+const seenKey = new Float64Array(SEEN_SIZE).fill(-1);
+const seenOwner = new Int32Array(SEEN_SIZE);
+let seenCount = 0;
+let seenIdCounter = 0;
+function seenHash(owner, key) {
+  return (Math.imul(owner + 1, 2654435761) ^ Math.imul(key % 4294967296, 40503) ^ Math.imul((key / 4294967296) | 0, 0x9e3779b1)) & (SEEN_SIZE - 1);
+}
+function seenHas(owner, key) {
+  let idx = seenHash(owner, key);
+  for (;;) {
+    const k = seenKey[idx];
+    if (k === -1) return false;
+    if (k === key && seenOwner[idx] === owner) return true;
+    idx = (idx + 1) & (SEEN_SIZE - 1);
+  }
+}
+function seenAdd(owner, key) {
+  if (seenCount > (SEEN_SIZE * 7) / 10) { seenKey.fill(-1); seenCount = 0; }
+  let idx = seenHash(owner, key);
+  for (;;) {
+    const k = seenKey[idx];
+    if (k === -1) { seenKey[idx] = key; seenOwner[idx] = owner; seenCount++; return; }
+    if (k === key && seenOwner[idx] === owner) return;
+    idx = (idx + 1) & (SEEN_SIZE - 1);
+  }
+}
+function improveView(viewCubie, back, origCubie, cubeBest, onImprove, ctx, state, maxLevel) {
   if (state.done) return;
-  if (state.seen === undefined) state.seen = new Set();
+  if (state.seenId === undefined) {
+    state.seenId = ++seenIdCounter;
+    state.pending = {
+      n: 0,
+      c8: new Int32Array(2500), u8: new Int32Array(2500), sp: new Int32Array(2500),
+      h: new Int32Array(2500), key: new Float64Array(2500),
+      moves: new Int32Array(2500 * 40), mlen: new Uint8Array(2500),
+      idx: new Int32Array(2500),
+    };
+    state.pendingKeys = new Set();
+    state.prom = 0;
+    state.fmProm = new Int32Array(18);
+    state.fmOrder = null;
+    state.enum = null;
+  }
   const t0 = twistOf(viewCubie.co), f0 = flipOf(viewCubie.eo), s0 = sliceOf(viewCubie.ep);
   const cp0 = cornerPermOf(viewCubie.cp), ss0 = s0 * 24 + sliceOrderOf(viewCubie.ep);
   if (state.d1 === undefined) state.d1 = h1(t0, f0, s0);
-  const stack = [];
-  const pending = [];
-  const pendingKeys = new Set();
   function processPending(d1) {
-    if (pending.length === 0) return;
-    pending.sort((x, y) => {
-      if (x.h !== y.h) return x.h - y.h;
-      const a = x.moves, b = y.moves;
-      for (let i = 0; i < a.length && i < b.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
-      return a.length - b.length;
+    const P = state.pending;
+    if (P.n === 0) return;
+    const idx = P.idx;
+    for (let i = 0; i < P.n; i++) idx[i] = i;
+    const order = Array.prototype.slice.call(idx.subarray(0, P.n));
+    order.sort((x, y) => {
+      if (P.h[x] !== P.h[y]) return P.h[x] - P.h[y];
+      const bx = x * 40, by = y * 40;
+      const lx = P.mlen[x], ly = P.mlen[y];
+      const lm = lx < ly ? lx : ly;
+      for (let i = 0; i < lm; i++) if (P.moves[bx + i] !== P.moves[by + i]) return P.moves[bx + i] - P.moves[by + i];
+      return lx - ly;
     });
-    for (const cand of pending) {
-      if (cubeBest.len <= 14) break;
-      if (d1 + cand.h > cubeBest.len + 1) { state.seen.add(cand.key); continue; }
-      const p2 = phase2Solve(cand.c8, cand.u8, cand.sp, cubeBest.len - d1 + 1, ctx);
-      state.seen.add(cand.key);
-      if (p2 === null) continue;
-      const full = simplify(back(simplify(cand.moves.concat(p2))));
-      if (full.length < cubeBest.len && replayOk(origCubie, full)) {
-        cubeBest.len = full.length;
-        cubeBest.moves = full;
-        onImprove();
-      }
-    }
-    pending.length = 0;
-    pendingKeys.clear();
-  }
-  function collectCandidate(d1) {
-    const after = applyMoves(viewCubie, stack);
-    const c8 = cornerPermOf(after.cp), u8 = udPermOf(after.ep), sp = slicePermOf(after.ep);
-    const key = (c8 * 40320 + u8) * 24 + sp;
-    if (state.seen.has(key) || pendingKeys.has(key)) return;
-    const hh = h2(c8, u8, sp);
-    if (d1 + hh > cubeBest.len + 1) { state.seen.add(key); return; }
-    pendingKeys.add(key);
-    pending.push({ moves: stack.slice(), c8, u8, sp, h: hh, key });
-    if (pending.length >= 5000) processPending(d1);
-  }
-  const frT = new Int32Array(64), frF = new Int32Array(64), frS = new Int32Array(64);
-  const frPF = new Int32Array(64), frCP = new Int32Array(64), frSS = new Int32Array(64);
-  const frNext = new Int32Array(64), frCnt = new Int32Array(64);
-  function enumerateLevel(d1) {
-    let depth = 0;
-    frT[0] = t0; frF[0] = f0; frS[0] = s0; frPF[0] = -1; frCP[0] = cp0; frSS[0] = ss0;
-    frNext[0] = 0; frCnt[0] = -1;
-    stack.length = 0;
-    while (depth >= 0) {
-      if (frCnt[depth] < 0) {
-        if (++ctx.n > ctx.cap) throw BUDGET;
-        const t = frT[depth], f = frF[depth], s = frS[depth];
-        if (t === 0 && f === 0 && s === GS) {
-          if (depth === d1) collectCandidate(d1);
-          frCnt[depth] = 0;
-        } else if (depth >= d1 || cubeBest.len <= 14) {
-          frCnt[depth] = 0;
-        } else {
-          frCnt[depth] = phase1Children(depth, t, f, s, frPF[depth], d1, frCP[depth], frSS[depth], cubeBest.len);
-          frNext[depth] = 0;
+    let oi = 0;
+    try {
+      for (; oi < order.length; oi++) {
+        const ci = order[oi];
+        if (cubeBest.len <= 14) break;
+        state.pendingKeys.delete(P.key[ci]);
+        if (d1 + P.h[ci] > cubeBest.len + 1) { seenAdd(state.seenId, P.key[ci]); continue; }
+        const p2 = phase2Solve(P.c8[ci], P.u8[ci], P.sp[ci], cubeBest.len - d1 + 1, ctx);
+        seenAdd(state.seenId, P.key[ci]);
+        if (p2 === null) continue;
+        const mv = [];
+        const base = ci * 40;
+        for (let i = 0; i < P.mlen[ci]; i++) mv.push(P.moves[base + i]);
+        const full = simplify(back(simplify(mv.concat(p2))));
+        if (full.length < cubeBest.len && replayOk(origCubie, full)) {
+          cubeBest.len = full.length;
+          cubeBest.moves = full;
+          onImprove();
         }
       }
-      if (frNext[depth] < frCnt[depth]) {
-        const slot = depth * 18 + frNext[depth]++;
-        const m = ord1M[slot];
-        stack.push(m);
-        depth++;
-        frT[depth] = ord1T[slot]; frF[depth] = ord1F[slot]; frS[depth] = ord1S[slot];
-        frPF[depth] = FACE[m]; frCP[depth] = ord1CP[slot]; frSS[depth] = ord1SS[slot];
-        frNext[depth] = 0; frCnt[depth] = -1;
+    } catch (e) {
+      // Compact unprocessed candidates to the front, preserving their records.
+      let w = 0;
+      for (let r = oi; r < order.length; r++) {
+        const ci = order[r];
+        if (w !== ci) {
+          P.c8[w] = P.c8[ci]; P.u8[w] = P.u8[ci]; P.sp[w] = P.sp[ci];
+          P.h[w] = P.h[ci]; P.key[w] = P.key[ci]; P.mlen[w] = P.mlen[ci];
+          P.moves.copyWithin(w * 40, ci * 40, ci * 40 + 40);
+        }
+        w++;
+      }
+      P.n = w;
+      throw e;
+    }
+    P.n = 0;
+    state.pendingKeys.clear();
+  }
+  function collectCandidate(d1) {
+    const en = state.enum;
+    const c8 = en.frCP[en.depth];
+    const sp = en.frSS[en.depth] % 24;
+    let cur = epBufA, nxt = epBufB;
+    cur.set(viewCubie.ep);
+    const stack = en.stack;
+    for (let i = 0; i < stack.length; i++) {
+      const mb = stack[i] * 12;
+      for (let to = 0; to < 12; to++) nxt[to] = cur[MEP[mb + to]];
+      const tmp = cur; cur = nxt; nxt = tmp;
+    }
+    const u8 = rankPerm(cur, 8);
+    const key = (c8 * 40320 + u8) * 24 + sp;
+    if (seenHas(state.seenId, key) || state.pendingKeys.has(key)) return;
+    const hh = h2(c8, u8, sp);
+    if (d1 + hh <= 18) { state.prom++; if (stack.length > 0) state.fmProm[stack[0]]++; }
+    if (d1 + hh > cubeBest.len + 1) { seenAdd(state.seenId, key); return; }
+    state.pendingKeys.add(key);
+    const P = state.pending;
+    const i = P.n++;
+    P.c8[i] = c8; P.u8[i] = u8; P.sp[i] = sp; P.h[i] = hh; P.key[i] = key;
+    P.mlen[i] = stack.length;
+    const base = i * 40;
+    for (let j = 0; j < stack.length; j++) P.moves[base + j] = stack[j];
+    if (P.n >= 2500) processPending(d1);
+  }
+  function enumerateLevel(d1, fm) {
+    let en = state.enum;
+    if (en === null || en.d1 !== d1 || en.fm !== fm) {
+      en = {
+        d1, fm, depth: 0, stack: [],
+        frT: new Int32Array(64), frF: new Int32Array(64), frS: new Int32Array(64),
+        frPF: new Int32Array(64), frCP: new Int32Array(64), frSS: new Int32Array(64),
+        frNext: new Int32Array(64), frCnt: new Int32Array(64),
+        frKids: [],
+      };
+      for (let i = 0; i < 64; i++) en.frKids.push(new Int32Array(18 * 7));
+      en.frT[0] = t0; en.frF[0] = f0; en.frS[0] = s0; en.frPF[0] = -1; en.frCP[0] = cp0; en.frSS[0] = ss0;
+      en.frNext[0] = 0; en.frCnt[0] = -1;
+      state.enum = en;
+    }
+    while (en.depth >= 0) {
+      const depth = en.depth;
+      if (en.frCnt[depth] < 0) {
+        if (++ctx.n > ctx.cap) throw BUDGET;
+        const t = en.frT[depth], f = en.frF[depth], s = en.frS[depth];
+        if (t === 0 && f === 0 && s === GS) {
+          if (depth === d1) collectCandidate(d1);
+          en.frCnt[depth] = 0;
+        } else if (depth >= d1 || cubeBest.len <= 14) {
+          en.frCnt[depth] = 0;
+        } else {
+          en.frCnt[depth] = phase1Children(depth, t, f, s, en.frPF[depth], d1, en.frCP[depth], en.frSS[depth], cubeBest.len, en.frKids[depth]);
+          en.frNext[depth] = 0;
+          if (depth === 0 && fm >= 0) {
+            const kids = en.frKids[0];
+            let lo = -1;
+            for (let i = 0; i < en.frCnt[0]; i++) if (kids[i * 7] === fm) { lo = i; break; }
+            if (lo < 0) { en.frCnt[0] = 0; } else { en.frNext[0] = lo; en.frCnt[0] = lo + 1; }
+          }
+        }
+      }
+      if (en.frNext[depth] < en.frCnt[depth]) {
+        const o = en.frNext[depth] * 7;
+        en.frNext[depth]++;
+        const kids = en.frKids[depth];
+        const m = kids[o];
+        en.stack.push(m);
+        en.depth = depth + 1;
+        const nd = en.depth;
+        en.frT[nd] = kids[o + 2]; en.frF[nd] = kids[o + 3]; en.frS[nd] = kids[o + 4];
+        en.frPF[nd] = FACE[m]; en.frCP[nd] = kids[o + 5]; en.frSS[nd] = kids[o + 6];
+        en.frNext[nd] = 0; en.frCnt[nd] = -1;
       } else {
-        if (depth > 0) stack.pop();
-        depth--;
+        if (depth > 0) en.stack.pop();
+        en.depth = depth - 1;
       }
     }
+    state.enum = null;
   }
-  while (state.d1 < cubeBest.len && cubeBest.len > 14) {
+  if (state.fm === undefined) state.fm = 0;
+  while (state.d1 <= maxLevel && state.d1 < cubeBest.len && cubeBest.len > 14) {
     const d1 = state.d1;
-    enumerateLevel(d1);
-    processPending(d1);
-    state.d1 = d1 + 1;
+    if (state.fm === 0) {
+      if (d1 >= 13) {
+        state.fmOrder = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+          .sort((x, y) => (state.fmProm[y] - state.fmProm[x]) || (x - y));
+      } else {
+        state.fmOrder = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+      }
+    }
+    while (state.fm < 18) {
+      enumerateLevel(d1, state.fmOrder[state.fm]);
+      processPending(d1);
+      state.fm++;
+      if (cubeBest.len <= 14) break;
+    }
+    if (state.fm >= 18) { state.fm = 0; state.d1 = d1 + 1; }
+    if (cubeBest.len <= 14) break;
   }
   if (cubeBest.len <= 14 || state.d1 >= cubeBest.len) state.done = true;
 }
 
 const STAGE_CAP = 2000000;
-const IMPROVE_BUDGET = 30000000;
+const IMPROVE_BUDGET = 25000000;
 
 function moveName(m) { return FACES[FACE[m]] + ['', '2', "'"][m % 3]; }
 
@@ -809,67 +1017,57 @@ function main() {
       } catch (e) { /* view skipped on budget/error; safe solution stands */ }
     }
   }
-  // Deep pass: node budget allocated by (bestLen - 13)^2 + 4 weight; top-2 views per cube.
+  // Deep pass in rounds over all (cube, view) pairs. Enumeration resumes mid-level
+  // across slices (state.enum persists), so slices make true progress. Rounds A/B
+  // complete shallow levels everywhere; later rounds sample deeper levels in
+  // priority order (longest current best first, then most promising candidates).
   const active = cubes.filter((c) => c.cubie !== null && c.best.moves !== null && c.best.len > 14);
-  let totalWeight = 0;
-  const weights = new Map();
-  for (const cube of active) {
-    const d = cube.best.len - 13;
-    const w = d * d + 4;
-    weights.set(cube, w);
-    totalWeight += w;
-  }
   const order = active.slice().sort((a, b) => (b.best.len - a.best.len) || (a.id < b.id ? -1 : 1));
-  function topViews(cube) {
-    const idx = [0, 1, 2, 3, 4, 5].filter((v) => cube.views[v] && cube.views[v].cubie !== null);
-    idx.sort((x, y) => (cube.viewLen[x] - cube.viewLen[y]) || (x - y));
-    return idx.slice(0, 3);
-  }
-  let usedTotal = 0;
-  const alloc = new Map();
+  const pairs = [];
   for (const cube of order) {
-    alloc.set(cube, Math.floor(IMPROVE_BUDGET * weights.get(cube) / totalWeight));
-  }
-  for (const cube of order) {
-    const views = topViews(cube);
-    let remaining = alloc.get(cube);
-    for (let vi = 0; vi < views.length; vi++) {
-      const v = views[vi];
-      if (remaining <= 0 || cube.best.len <= 14) break;
-      // Reserve shares for later views so the first view cannot starve them.
-      const shares = [40, 35, 25];
-      let shareSum = 0;
-      for (let k = vi; k < views.length; k++) shareSum += shares[k];
-      const cap = vi === views.length - 1 ? remaining : Math.floor(remaining * shares[vi] / shareSum);
-      const ctx = { n: 0, cap };
-      try {
-        improveView(cube.views[v].cubie, cube.views[v].back, cube.cubie, cube.best, () => writeCube(cube), ctx, cube.states[v]);
-      } catch (e) { if (e !== BUDGET) { /* keep best so far */ } }
-      remaining -= ctx.n;
-      usedTotal += ctx.n;
+    for (let v = 0; v < 6; v++) {
+      if (cube.views[v] && cube.views[v].cubie !== null) pairs.push({ cube, v });
     }
   }
-  // Second round with leftover nodes (enumeration finished early on some cubes).
-  let leftover = IMPROVE_BUDGET - usedTotal;
-  if (leftover > 0) {
-    const still = order.filter((c) => c.best.len > 14);
-    let wsum = 0;
-    for (const cube of still) wsum += weights.get(cube);
-    for (const cube of still) {
-      if (leftover <= 0) break;
-      let share = Math.floor(leftover * weights.get(cube) / wsum);
-      if (share <= 0) continue;
-      const views = topViews(cube);
-      for (const v of views) {
-        if (share <= 0 || cube.best.len <= 14) break;
-        const cap = v === views[0] ? Math.ceil(share / 2) : share;
-        const ctx = { n: 0, cap };
-        try {
-          improveView(cube.views[v].cubie, cube.views[v].back, cube.cubie, cube.best, () => writeCube(cube), ctx, cube.states[v]);
-        } catch (e) { if (e !== BUDGET) { /* keep best so far */ } }
-        share -= ctx.n;
-      }
+  let budgetLeft = IMPROVE_BUDGET;
+  function runPair(pair, maxLevel, cap) {
+    if (budgetLeft <= 0 || cap <= 0) return;
+    const cube = pair.cube, v = pair.v;
+    if (cube.best.len <= 14 || cube.states[v].done) return;
+    const ctx = { n: 0, cap: Math.min(cap, budgetLeft) };
+    try {
+      improveView(cube.views[v].cubie, cube.views[v].back, cube.cubie, cube.best, () => writeCube(cube), ctx, cube.states[v], maxLevel);
+    } catch (e) { if (e !== BUDGET) { /* keep best so far */ } }
+    budgetLeft -= ctx.n;
+  }
+  for (const pair of pairs) runPair(pair, 11, 120000);
+  // Round B: level 12 for the three most promising views per cube; remaining views
+  // only for cubes still at 20+ afterwards.
+  for (const cube of order) {
+    const cpairs = pairs.filter((pr) => pr.cube === cube).sort((x, y) =>
+      ((y.cube.states[y.v].prom || 0) - (x.cube.states[x.v].prom || 0)) || (x.v - y.v));
+    for (let i = 0; i < cpairs.length && i < 2; i++) runPair(cpairs[i], 12, 520000);
+    if (cube.best.len >= 20) for (let i = 2; i < cpairs.length && i < 4; i++) runPair(cpairs[i], 12, 520000);
+  }
+  for (let pass = 0; pass < 10 && budgetLeft > 0; pass++) {
+    const maxLevel = 13 + Math.max(0, (pass - 2) >> 1);
+    const ranked = pairs.slice().sort((x, y) =>
+      (y.cube.best.len - x.cube.best.len) ||
+      ((y.cube.states[y.v].prom || 0) - (x.cube.states[x.v].prom || 0)) ||
+      (x.cube.id < y.cube.id ? -1 : x.cube.id > y.cube.id ? 1 : 0) ||
+      (x.v - y.v));
+    let anyOpen = false;
+    const served = new Map();
+    for (const pair of ranked) {
+      if (budgetLeft <= 0) break;
+      if (pair.cube.best.len <= 14 || pair.cube.states[pair.v].done) continue;
+      anyOpen = true;
+      const nServed = served.get(pair.cube) || 0;
+      if (nServed >= 2) continue;
+      served.set(pair.cube, nServed + 1);
+      runPair(pair, maxLevel, 800000);
     }
+    if (!anyOpen) break;
   }
   for (const cube of cubes) writeCube(cube);
 }

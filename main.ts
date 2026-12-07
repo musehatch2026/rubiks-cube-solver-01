@@ -211,6 +211,19 @@ function sliceOrderOf(ep) {
 let twistMove, flipMove, sliceMove, cornerMove, udMove, slicePermMove;
 let prST, prSF, prTF, prCS, prUS;
 let cornerMove18, distCP, ssMove, distSS;
+let stMove = null, sfMove = null, maxDistCP = 0, maxDistSS = 0;
+// Allowed phase-1 moves per prevFace+1 (index 0 = no prev face).
+const ALLOWED = [];
+for (let pf = -1; pf < 6; pf++) {
+  const lst = [];
+  for (let m = 0; m < 18; m++) {
+    const fc = FACE[m];
+    if (fc === pf) continue;
+    if (pf >= 0 && AXIS[m] === AXIS[pf * 3] && fc < pf) continue;
+    lst.push(m);
+  }
+  ALLOWED.push(new Uint8Array(lst));
+}
 let GS = 0;
 function bfsPrune(sizeA, sizeB, moveA, moveB, nMoves, goalA, goalB) {
   const dist = new Uint8Array(sizeA * sizeB).fill(255);
@@ -314,7 +327,7 @@ function buildTables() {
       }
     }
   }
-  buildMitm1();;
+  buildMitm1();
   prCS = bfsPrune(40320, 24, cornerMove, slicePermMove, 10, 0, 0);
   prUS = bfsPrune(40320, 24, udMove, slicePermMove, 10, 0, 0);
   buildMitm();
@@ -355,42 +368,76 @@ function buildTables() {
     }
   }
   distSS = bfsPrune(495 * 24, 1, ssMove, new Uint16Array(18), 18, GS * 24, 0);
+  for (let i = 0; i < distCP.length; i++) if (distCP[i] > maxDistCP) maxDistCP = distCP[i];
+  for (let i = 0; i < distSS.length; i++) if (distSS[i] > maxDistSS) maxDistSS = distSS[i];
 }
-let minF = null, minT = null, minS32 = null;
+let minF = null, minT = null;
+let m1Off = null, m1List = null, m1Head = null, m1Mtf = null, m1Bloom = null;
+// Exact phase-1 distance via packed head (first 4 bucket entries inline in
+// m1Head[tf*2..tf*2+1]) plus overflow scan in m1List for larger buckets.
+function m1Exact(tf, s) {
+  const hb = tf * 2;
+  const w0 = m1Head[hb];
+  const cnt = w0 >>> 24;
+  if (cnt === 0) return 8;
+  const e0 = w0 & 4095;
+  if ((e0 >> 3) === s) return e0 & 7;
+  if ((e0 >> 3) > s) return 8;
+  if (cnt === 1) return 8;
+  const e1 = (w0 >> 12) & 4095;
+  if ((e1 >> 3) === s) return e1 & 7;
+  if ((e1 >> 3) > s) return 8;
+  if (cnt === 2) return 8;
+  const w1 = m1Head[hb + 1];
+  const e2 = w1 & 4095;
+  if ((e2 >> 3) === s) return e2 & 7;
+  if ((e2 >> 3) > s) return 8;
+  if (cnt === 3) return 8;
+  const e3 = (w1 >> 12) & 4095;
+  if ((e3 >> 3) === s) return e3 & 7;
+  if ((e3 >> 3) > s) return 8;
+  if (cnt === 4) return 8;
+  let i = m1Off[tf] + 4;
+  const e = m1Off[tf + 1];
+  for (; i < e; i++) {
+    const v = m1List[i];
+    const vs = v >> 3;
+    if (vs === s) return v & 7;
+    if (vs > s) break;
+  }
+  return 8;
+}
 function h1(t, f, s) {
-  const a = minF[s * 2187 + t], b = minT[s * 2048 + f], c = minS32[(t * 2048 + f) * 16 + (s >> 5)];
+  const a = minF[s * 2187 + t], b = minT[s * 2048 + f];
   const m = a > b ? a : b;
-  return m > c ? m : c;
+  const e = m1Exact(t * 2048 + f, s);
+  return e > m ? e : m;
 }
 // Phase-1 exact distance shell: BFS in (twist, flip, slice) space to depth 7.
 // Absent states have exact phase-1 distance >= 8, so 8 is an admissible bound.
+// Builds minF/minT projections and (twist,flip)-bucketed exact lists.
 const M1_SIZE = 1 << 25;
-let m1Key = new Uint32Array(M1_SIZE).fill(0xFFFFFFFF);
 function m1Hash(key) {
   return (Math.imul(key, 2654435761) >>> 7) & (M1_SIZE - 1);
 }
 function buildMitm1() {
   minF = new Uint8Array(495 * 2187).fill(8);
   minT = new Uint8Array(495 * 2048).fill(8);
-  minS32 = new Uint8Array(2187 * 2048 * 16).fill(8);
-  function updMin(key, d) {
-    const s = key % 495;
-    const tf = (key / 495) | 0;
-    const t = (tf / 2048) | 0;
-    const f = tf % 2048;
+  const m1Key = new Uint32Array(M1_SIZE).fill(0xFFFFFFFF);
+  function updMin(s, t, f, d) {
     const a = s * 2187 + t;
     if (d < minF[a]) minF[a] = d;
     const b = s * 2048 + f;
     if (d < minT[b]) minT[b] = d;
-    const c = tf * 16 + (s >> 5);
-    if (d < minS32[c]) minS32[c] = d;
   }
   const rootKey = GS;
   m1Key[m1Hash(rootKey)] = rootKey;
-  updMin(rootKey, 0);
+  updMin(GS, 0, 0, 0);
   const queue = new Uint32Array(14000000);
+  const levelStart = new Int32Array(9);
   queue[0] = rootKey;
   let head = 0, tail = 1;
+  levelStart[0] = 0; levelStart[1] = 1;
   for (let depth = 0; depth < 7; depth++) {
     const levelEnd = tail;
     for (; head < levelEnd; head++) {
@@ -410,15 +457,67 @@ function buildMitm1() {
           if (k === 0xFFFFFFFF) {
             m1Key[idx] = key;
             queue[tail++] = key;
-            updMin(key, depth + 1);
+            updMin(ns, nt, nf, depth + 1);
             break;
           }
           idx = (idx + 1) & (M1_SIZE - 1);
         }
       }
     }
+    levelStart[depth + 2] = tail;
   }
-  m1Key = null;
+  const ecount = tail;
+  const NB = 2187 * 2048;
+  m1Off = new Uint32Array(NB + 1);
+  for (let i = 0; i < ecount; i++) m1Off[((queue[i] / 495) | 0) + 1]++;
+  for (let i = 0; i < NB; i++) m1Off[i + 1] += m1Off[i];
+  m1List = new Uint16Array(ecount);
+  const cursor = new Uint32Array(NB);
+  for (let i = 0; i < NB; i++) cursor[i] = m1Off[i];
+  for (let d = 0; d <= 7; d++) {
+    for (let i = levelStart[d]; i < levelStart[d + 1]; i++) {
+      const key = queue[i];
+      const tf = (key / 495) | 0;
+      m1List[cursor[tf]++] = (key % 495) * 8 + d;
+    }
+  }
+  for (let tf = 0; tf < NB; tf++) {
+    const b = m1Off[tf], e = m1Off[tf + 1];
+    for (let i = b + 1; i < e; i++) {
+      const v = m1List[i];
+      let j = i - 1;
+      while (j >= b && m1List[j] > v) { m1List[j + 1] = m1List[j]; j--; }
+      m1List[j + 1] = v;
+    }
+  }
+  m1Head = new Uint32Array(NB * 2);
+  m1Mtf = new Uint8Array(NB).fill(8);
+  m1Bloom = new Uint32Array(NB);
+  for (let tf = 0; tf < NB; tf++) {
+    const b = m1Off[tf], e = m1Off[tf + 1];
+    const cnt = e - b;
+    if (cnt === 0) continue;
+    let mn = 8, bloom = 0;
+    for (let i = b; i < e; i++) {
+      const v = m1List[i];
+      const d = v & 7;
+      if (d < mn) mn = d;
+      const sv = (v >> 3) + 1;
+      bloom |= 1 << ((Math.imul(sv, 2654435761) >>> 27) & 31);
+      bloom |= 1 << ((Math.imul(sv, 2246822519) >>> 27) & 31);
+    }
+    m1Mtf[tf] = mn;
+    m1Bloom[tf] = bloom;
+    let w0 = cnt << 24;
+    w0 |= m1List[b];
+    if (cnt > 1) w0 |= m1List[b + 1] << 12;
+    m1Head[tf * 2] = w0;
+    if (cnt > 2) {
+      let w1 = m1List[b + 2];
+      if (cnt > 3) w1 |= m1List[b + 3] << 12;
+      m1Head[tf * 2 + 1] = w1;
+    }
+  }
 }
 function h2(c, u, sp) {
   const a = prCS[c * 24 + sp], b = prUS[u * 24 + sp];
@@ -671,24 +770,68 @@ function phase1Children(g, t, f, s, prevFace, bound, cpCoord, ssCoord, totalBoun
   const tb = t * 18, fb = f * 18, sb = s * 18;
   const cpb = cpCoord * 18, ssb = ssCoord * 18;
   const base = g * 18;
+  const rem1 = bound - g - 1;
+  const needCP = g + 1 + maxDistCP > totalBound;
+  const needSS = g + 1 + maxDistSS > totalBound;
+  const allowed = ALLOWED[prevFace + 1];
+  const _minF = minF, _minT = minT, _head = m1Head, _off = m1Off, _list = m1List, _mtf = m1Mtf, _bloom = m1Bloom;
   let cnt = 0;
-  for (let m = 0; m < 18; m++) {
-    const fc = FACE[m];
-    if (fc === prevFace) continue;
-    if (prevFace >= 0 && AXIS[m] === AXIS[prevFace * 3] && fc < prevFace) continue;
+  for (let ai = 0; ai < allowed.length; ai++) {
+    const m = allowed[ai];
     const nt = twistMove[tb + m], nf = flipMove[fb + m], ns = sliceMove[sb + m];
-    let hh = minF[ns * 2187 + nt];
-    if (g + 1 + hh > bound) continue;
-    const _hf = minT[ns * 2048 + nf];
-    if (_hf > hh) { hh = _hf; if (g + 1 + hh > bound) continue; }
-    if (hh > bound - g - 4) {
-      const _ms = minS32[(nt * 2048 + nf) * 16 + (ns >> 5)];
-      if (_ms > hh) { hh = _ms; if (g + 1 + hh > bound) continue; }
+    let hh = _minF[ns * 2187 + nt];
+    if (hh > rem1) continue;
+    const hf = _minT[ns * 2048 + nf];
+    if (hf > hh) { hh = hf; if (hh > rem1) continue; }
+    if (hh > rem1 - 2) {
+      // Mtf prefilter (cache-resident), then per-tf Bloom, then packed head.
+      const tf = nt * 2048 + nf;
+      const mtfV = _mtf[tf];
+      if (mtfV > hh) { hh = mtfV; if (hh > rem1) continue; }
+      const bloom = _bloom[tf];
+      const sv = ns + 1;
+      if (bloom === 0 || ((bloom >> ((Math.imul(sv, 2654435761) >>> 27) & 31)) & 1) === 0 || ((bloom >> ((Math.imul(sv, 2246822519) >>> 27) & 31)) & 1) === 0) {
+        if (8 > rem1) continue;
+        hh = 8;
+      } else {
+      const hb = tf * 2;
+      const w0 = _head[hb];
+      const bcnt = w0 >>> 24;
+      let e = 8;
+      if (bcnt !== 0) {
+        const e0 = w0 & 4095;
+        if ((e0 >> 3) === ns) e = e0 & 7;
+        else if ((e0 >> 3) < ns && bcnt > 1) {
+          const e1 = (w0 >> 12) & 4095;
+          if ((e1 >> 3) === ns) e = e1 & 7;
+          else if ((e1 >> 3) < ns && bcnt > 2) {
+            const w1 = _head[hb + 1];
+            const e2 = w1 & 4095;
+            if ((e2 >> 3) === ns) e = e2 & 7;
+            else if ((e2 >> 3) < ns && bcnt > 3) {
+              const e3 = (w1 >> 12) & 4095;
+              if ((e3 >> 3) === ns) e = e3 & 7;
+              else if ((e3 >> 3) < ns && bcnt > 4) {
+                let ii = _off[tf] + 4;
+                const ee = _off[tf + 1];
+                for (; ii < ee; ii++) {
+                  const v = _list[ii];
+                  const vs = v >> 3;
+                  if (vs === ns) { e = v & 7; break; }
+                  if (vs > ns) break;
+                }
+              }
+            }
+          }
+        }
+      }
+      if (e > hh) { hh = e; if (hh > rem1) continue; }
+      }
     }
     const ncp = cornerMove18[cpb + m];
-    if (g + 1 + distCP[ncp] > totalBound) continue;
+    if (needCP && g + 1 + distCP[ncp] > totalBound) continue;
     const nss = ssMove[ssb + m];
-    if (g + 1 + distSS[nss] > totalBound) continue;
+    if (needSS && g + 1 + distSS[nss] > totalBound) continue;
     if (out !== null) {
       const o = cnt * 7;
       out[o] = m; out[o + 1] = hh; out[o + 2] = nt; out[o + 3] = nf; out[o + 4] = ns; out[o + 5] = ncp; out[o + 6] = nss;
@@ -747,7 +890,7 @@ const epBufA = new Uint8Array(12), epBufB = new Uint8Array(12);
 // Global bounded seen-table for processed phase-2 states, keyed by (owner, key).
 // Resets wholesale when load exceeds 70% (dedupe loss only; replay gate keeps
 // every adopted solution valid regardless).
-const SEEN_SIZE = 1 << 22;
+const SEEN_SIZE = 1 << 21;
 const seenKey = new Float64Array(SEEN_SIZE).fill(-1);
 const seenOwner = new Int32Array(SEEN_SIZE);
 let seenCount = 0;
@@ -786,7 +929,7 @@ function improveView(viewCubie, back, origCubie, cubeBest, onImprove, ctx, state
       idx: new Int32Array(2500),
     };
     state.pendingKeys = new Set();
-    state.prom = 0;
+    state.prom = 0; state.cand = 0; state.hit = 0; state.improve = 0;
     state.fmProm = new Int32Array(18);
     state.fmOrder = null;
     state.enum = null;
@@ -818,6 +961,7 @@ function improveView(viewCubie, back, origCubie, cubeBest, onImprove, ctx, state
         const p2 = phase2Solve(P.c8[ci], P.u8[ci], P.sp[ci], cubeBest.len - d1 + 1, ctx);
         seenAdd(state.seenId, P.key[ci]);
         if (p2 === null) continue;
+        state.hit++;
         const mv = [];
         const base = ci * 40;
         for (let i = 0; i < P.mlen[ci]; i++) mv.push(P.moves[base + i]);
@@ -825,6 +969,7 @@ function improveView(viewCubie, back, origCubie, cubeBest, onImprove, ctx, state
         if (full.length < cubeBest.len && replayOk(origCubie, full)) {
           cubeBest.len = full.length;
           cubeBest.moves = full;
+          state.improve++;
           onImprove();
         }
       }
@@ -862,6 +1007,7 @@ function improveView(viewCubie, back, origCubie, cubeBest, onImprove, ctx, state
     const key = (c8 * 40320 + u8) * 24 + sp;
     if (seenHas(state.seenId, key) || state.pendingKeys.has(key)) return;
     const hh = h2(c8, u8, sp);
+    state.cand++;
     if (d1 + hh <= 18) { state.prom++; if (stack.length > 0) state.fmProm[stack[0]]++; }
     if (d1 + hh > cubeBest.len + 1) { seenAdd(state.seenId, key); return; }
     state.pendingKeys.add(key);
@@ -951,7 +1097,7 @@ function improveView(viewCubie, back, origCubie, cubeBest, onImprove, ctx, state
 }
 
 const STAGE_CAP = 2000000;
-const IMPROVE_BUDGET = 25000000;
+const IMPROVE_BUDGET = 22000000;
 
 function moveName(m) { return FACES[FACE[m]] + ['', '2', "'"][m % 3]; }
 
@@ -1021,8 +1167,20 @@ function main() {
   // across slices (state.enum persists), so slices make true progress. Rounds A/B
   // complete shallow levels everywhere; later rounds sample deeper levels in
   // priority order (longest current best first, then most promising candidates).
+  for (const cube of cubes) {
+    if (cube.cubie === null) { cube.lb = 0; continue; }
+    const s0 = sliceOf(cube.cubie.ep);
+    const lbCP = distCP[cornerPermOf(cube.cubie.cp)];
+    const lbSS = distSS[s0 * 24 + sliceOrderOf(cube.cubie.ep)];
+    cube.lb = lbCP > lbSS ? lbCP : lbSS;
+  }
+  function pairScore(pair) {
+    const st = pair.cube.states[pair.v];
+    return (st.prom || 0) + (st.hit || 0) * 30 + (st.improve || 0) * 200;
+  }
+  function cubeGap(cube) { return cube.best.len - cube.lb; }
   const active = cubes.filter((c) => c.cubie !== null && c.best.moves !== null && c.best.len > 14);
-  const order = active.slice().sort((a, b) => (b.best.len - a.best.len) || (a.id < b.id ? -1 : 1));
+  const order = active.slice().sort((a, b) => (cubeGap(b) - cubeGap(a)) || (b.best.len - a.best.len) || (a.id < b.id ? -1 : 1));
   const pairs = [];
   for (const cube of order) {
     for (let v = 0; v < 6; v++) {
@@ -1041,19 +1199,20 @@ function main() {
     budgetLeft -= ctx.n;
   }
   for (const pair of pairs) runPair(pair, 11, 120000);
-  // Round B: level 12 for the three most promising views per cube; remaining views
-  // only for cubes still at 20+ afterwards.
+  // Round B: level 12 for the most promising views per cube (hit-rate feedback
+  // via pairScore); cubes with a larger best-minus-lower-bound gap get more views.
   for (const cube of order) {
     const cpairs = pairs.filter((pr) => pr.cube === cube).sort((x, y) =>
-      ((y.cube.states[y.v].prom || 0) - (x.cube.states[x.v].prom || 0)) || (x.v - y.v));
-    for (let i = 0; i < cpairs.length && i < 2; i++) runPair(cpairs[i], 12, 520000);
-    if (cube.best.len >= 20) for (let i = 2; i < cpairs.length && i < 4; i++) runPair(cpairs[i], 12, 520000);
+      (pairScore(y) - pairScore(x)) || (x.v - y.v));
+    const nViews = cubeGap(cube) >= 10 ? 3 : 2;
+    for (let i = 0; i < cpairs.length && i < nViews; i++) runPair(cpairs[i], 12, 520000);
   }
-  for (let pass = 0; pass < 10 && budgetLeft > 0; pass++) {
+  for (let pass = 0; pass < 14 && budgetLeft > 0; pass++) {
     const maxLevel = 13 + Math.max(0, (pass - 2) >> 1);
     const ranked = pairs.slice().sort((x, y) =>
+      (cubeGap(y.cube) - cubeGap(x.cube)) ||
       (y.cube.best.len - x.cube.best.len) ||
-      ((y.cube.states[y.v].prom || 0) - (x.cube.states[x.v].prom || 0)) ||
+      (pairScore(y) - pairScore(x)) ||
       (x.cube.id < y.cube.id ? -1 : x.cube.id > y.cube.id ? 1 : 0) ||
       (x.v - y.v));
     let anyOpen = false;
@@ -1062,10 +1221,13 @@ function main() {
       if (budgetLeft <= 0) break;
       if (pair.cube.best.len <= 14 || pair.cube.states[pair.v].done) continue;
       anyOpen = true;
+      const limitViews = pair.cube.best.len >= 19 ? 3 : pair.cube.best.len >= 18 ? 2 : 1;
       const nServed = served.get(pair.cube) || 0;
-      if (nServed >= 2) continue;
+      if (nServed >= limitViews) continue;
       served.set(pair.cube, nServed + 1);
-      runPair(pair, maxLevel, 800000);
+      const gap = cubeGap(pair.cube);
+      const slice = 600000 + gap * 60000;
+      runPair(pair, maxLevel, slice > 1200000 ? 1200000 : slice);
     }
     if (!anyOpen) break;
   }
